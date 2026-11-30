@@ -9,7 +9,11 @@ After steps 1-2, nothing is bigger than ~(n_region, n_label, n_r, n_wl).
 """
 
 import json
+import sys
+import time
 from argparse import ArgumentParser, Namespace
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import healpy as hp
@@ -18,19 +22,20 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from numpy.typing import NDArray
 from talltable.partition import part_to_level_index
+from tqdm import tqdm
 
 from stacking import analysis
 from stacking.catalog import Catalog, load_catalog
 from stacking.estimator import Sums, combine
 from stacking.paths import data_paths
-from stacking.tables import Header, check_headers, inflate, read_header, read_randoms
+from stacking.tables import Header, check_headers, inflate, read_header
 
-BATCH = 4096  # galaxies read at once; ~0.2 GB of float64 sums on the LRG-Hα grid
+BATCH = 4096  # rows read at once; ~0.2 GB of float64 galaxy sums on the LRG-Hα grid
 
 
 def parse_args() -> Namespace:
     ap = ArgumentParser()
-    ap.add_argument("table_dir", type=Path, help="has galaxies.parquet, part*-rand.parquet")
+    ap.add_argument("table_dir", type=Path, help="has galaxies.parquet, randoms.parquet")
     ap.add_argument("-o", "--out", type=Path, required=True, help=".npz")
     ap.add_argument(
         "--z-edges", type=float, nargs="+",
@@ -88,7 +93,9 @@ def sum_galaxies(path: Path, cat: Catalog, cell: NDArray, n_cells: int) -> Sums:
     order = np.argsort(cat.id)
     total = Sums(*(np.zeros((n_cells, *stack_shape(header))) for _ in range(4)))
 
-    for batch in pq.ParquetFile(path).iter_batches(batch_size=BATCH):
+    file = pq.ParquetFile(path)
+    n_batches = -(-file.metadata.num_rows // BATCH)
+    for batch in tqdm(file.iter_batches(batch_size=BATCH), total=n_batches, desc="galaxies"):
         table = pa.Table.from_batches([batch])
         id = table["id"].to_numpy()
         rows = order[np.searchsorted(cat.id, id, sorter=order)]
@@ -99,39 +106,57 @@ def sum_galaxies(path: Path, cat: Catalog, cell: NDArray, n_cells: int) -> Sums:
 
 
 def sum_randoms(
-    table_dir: Path, header: Header, level: int, jk_regions: NDArray
+    path: Path, header: Header, level: int, jk_regions: NDArray
 ) -> tuple[Sums, NDArray]:
     """Random sums (n_region, n_slice, n_r, n_wl) and summed weights (n_region, n_slice).
 
+    path: randoms.parquet, one row per (partition, slice)
     jk_regions: the sorted healpix indices that are jackknife regions."""
+    check_headers(header, read_header(path))
     n_slice = len(header.z_edges) - 1
     shape = (len(jk_regions), n_slice, *stack_shape(header))
     total = Sums(*(np.zeros(shape) for _ in range(4)))
     W = np.zeros((len(jk_regions), n_slice))
 
-    for path in sorted(table_dir.glob("part*-rand.parquet")):
-        check_headers(header, read_header(path))
-        part, w, sums = read_randoms(path)
-        i = np.searchsorted(jk_regions, partition_region(part, level))
-        assert jk_regions[i] == partition_region(part, level)
+    file = pq.ParquetFile(path)
+    n_batches = -(-file.metadata.num_rows // BATCH)
+    for batch in tqdm(file.iter_batches(batch_size=BATCH), total=n_batches, desc="randoms"):
+        table = pa.Table.from_batches([batch])
+        pix = [partition_region(p, level) for p in table["part"].to_numpy().tolist()]
+        region = np.searchsorted(jk_regions, pix)
+        assert np.array_equal(jk_regions[region], pix)
+        cell = (region, table["slice"].to_numpy())
+
+        sums = inflate(table, header)
         for k in "SZVN":
-            getattr(total, k)[i] += getattr(sums, k)
-        W[i] += w
+            np.add.at(getattr(total, k), cell, getattr(sums, k))
+        np.add.at(W, cell, table["W"].to_numpy())
 
     return total, W
+
+
+@contextmanager
+def timed(what: str) -> Iterator[None]:
+    """Print how long the block took."""
+    start = time.perf_counter()
+    yield
+    print(f"{what}: {time.perf_counter() - start:.1f} s")
 
 
 # ---- main -------------------------------------------------------------------------------
 
 
 def main(table_dir: Path, out: Path, z_edges: list[float] | None, jk_region_level: int) -> None:
-    header = read_header(table_dir / "galaxies.parquet")
+    sys.stdout.reconfigure(line_buffering=True)  # print promptly, even to a pipe or file
+    galaxies, randoms = table_dir / "galaxies.parquet", table_dir / "randoms.parquet"
+    header = read_header(galaxies)
     prov = header.provenance
 
     # the same tracers make_tables used, from the config stored in the table
-    tracer, caps = json.loads(prov["config.tracer"]), json.loads(prov["config.caps"])
-    cat = load_catalog(data_paths(tracer, caps))
-    cat = cat[(cat.z >= header.z_edges[0]) & (cat.z < header.z_edges[-1])]
+    with timed("catalog"):
+        tracer, caps = json.loads(prov["config.tracer"]), json.loads(prov["config.caps"])
+        cat = load_catalog(data_paths(tracer, caps))
+        cat = cat[(cat.z >= header.z_edges[0]) & (cat.z < header.z_edges[-1])]
 
     # labels, regions, and random z-slices for every tracer
     label_edges = header.z_edges if z_edges is None else np.array(z_edges)
@@ -140,7 +165,7 @@ def main(table_dir: Path, out: Path, z_edges: list[float] | None, jk_region_leve
     n_slice = len(header.z_edges) - 1
     z_slice = np.searchsorted(header.z_edges, cat.z, side="right") - 1
 
-    parts = [int(p.name[4:].split("-")[0]) for p in table_dir.glob("part*-rand.parquet")]
+    parts = np.unique(pq.read_table(randoms, columns=["part"])["part"].to_numpy()).tolist()
     pix = galaxy_region(cat, jk_region_level)
     regions = np.unique(np.concatenate([pix, [partition_region(p, jk_region_level) for p in parts]]))
     region = np.searchsorted(regions, pix)
@@ -148,10 +173,9 @@ def main(table_dir: Path, out: Path, z_edges: list[float] | None, jk_region_leve
     print(f"{len(cat)} tracers, {n_label} labels, {n_region} regions, {len(parts)} partitions")
 
     # data: weighted sums in every (region, label) cell
-    data = sum_galaxies(
-        table_dir / "galaxies.parquet", cat, region * n_label + label, n_region * n_label
-    )
-    data = reshape(data, n_region, n_label)
+    with timed("galaxies"):
+        data = sum_galaxies(galaxies, cat, region * n_label + label, n_region * n_label)
+        data = reshape(data, n_region, n_label)
 
     # data weight in each (region, label, slice), counted from the catalog, by
     # where the tracer lives, so it follows the same rule as the randoms' W
@@ -159,7 +183,8 @@ def main(table_dir: Path, out: Path, z_edges: list[float] | None, jk_region_leve
     np.add.at(W_data, (region, label, z_slice), cat.weight)
 
     # randoms: sums and weights in every (region, slice) cell
-    rand, W_rand = sum_randoms(table_dir, header, jk_region_level, regions)
+    with timed("randoms"):
+        rand, W_rand = sum_randoms(randoms, header, jk_region_level, regions)
 
     # coarse bins; every coarse edge must be a fine edge. hard-wired for the LRG-Hα run:
     #   r: 0, .05, .1, .2, .3, .53, .95, 1.7, 3 cMpc
@@ -176,7 +201,8 @@ def main(table_dir: Path, out: Path, z_edges: list[float] | None, jk_region_leve
     dJ = analysis.estimate(total(data), W_data.sum(0), total(rand), W_rand.sum(0))
 
     # errors: the same, leaving out one region at a time
-    samples = analysis.jackknife(data, W_data, rand, W_rand)  # (n_region, n_label, n_R, n_WL)
+    with timed("jackknife"):
+        samples = analysis.jackknife(data, W_data, rand, W_rand)  # (n_region, n_label, n_R, n_WL)
     cov = analysis.jackknife_cov(samples)  # (n_label * n_R * n_WL,) squared
 
     # H-alpha line excess, and its errors from the same jackknife samples

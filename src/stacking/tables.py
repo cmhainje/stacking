@@ -1,5 +1,6 @@
 import json
 from collections.abc import Generator, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -9,10 +10,12 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from numpy.typing import DTypeLike, NDArray
+from tqdm import tqdm
 
 from .estimator import Sums
 
 ROW_GROUP = 64  # rows; the full grid is ~0.6 MB per galaxy
+READ_THREADS = 16  # for many small files; Ceph takes ~70 ms to open each one
 
 
 @dataclass(frozen=True)
@@ -44,7 +47,12 @@ def check_headers(a: Header, b: Header) -> None:
 
 def read_header(path: Path) -> Header:
     """Read a table's metadata."""
-    h = json.loads(pq.read_schema(path).metadata[b"header"])
+    return parse_header(pq.read_schema(path).metadata)
+
+
+def parse_header(metadata: dict[bytes, bytes]) -> Header:
+    """The header from a table's schema metadata."""
+    h = json.loads(metadata[b"header"])
     return Header(
         np.array(h["r_edges"]),
         np.array(h["wl_edges"]),
@@ -215,8 +223,41 @@ def write_randoms(
     write_table(path, make_table(columns, header, part=str(part)))
 
 
-def read_randoms(path: Path) -> tuple[int, NDArray, Sums]:
-    """Partition, summed weight of its randoms in each redshift slice, and its sums."""
-    part = int(pq.read_schema(path).metadata[b"part"])
-    table = pq.read_table(path)
-    return part, table["W"].to_numpy(), inflate(table, read_header(path))
+def merge_randoms(paths: list[Path], out: Path, header: Header) -> None:
+    """Stack the per-partition random tables into one, adding `part` and `slice`
+    columns; one row per (partition, redshift slice), in the order of `paths`.
+
+    Nothing gets added up, since each partition's rows are all in one file. Every file
+    must match `header` (normally the merged galaxies'), apart from being one of its
+    git commits. Opening many small files on Ceph is slow, so a pool of threads reads
+    them."""
+    commits = header.provenance["git_commit"].split(", ")
+
+    def read(path: Path) -> pa.Table:
+        table = pq.read_table(path)
+        meta = table.schema.metadata
+        h = parse_header(meta)
+        if h.provenance["git_commit"] not in commits:
+            raise RuntimeError(f"{path} is from a commit the galaxies aren't")
+        same_commit = h.provenance | {"git_commit": header.provenance["git_commit"]}
+        check_headers(header, replace(h, provenance=same_commit))
+        n = table.num_rows
+        columns = {
+            "part": pa.array(np.full(n, int(meta[b"part"])), pa.int64()),
+            "slice": pa.array(np.arange(n), pa.int32()),
+        }
+        columns |= {k: table[k] for k in ["W", "S", "Z", "V", "N"]}
+        return make_table(columns, header)
+
+    with ThreadPoolExecutor(READ_THREADS) as pool:
+        tables = pool.map(read, paths)
+        first = next(tables)
+        with open_writer(out, first.schema) as w:
+            rows = [first]
+            for table in tqdm(tables, total=len(paths), initial=1, desc="randoms"):
+                rows.append(table)
+                if sum(t.num_rows for t in rows) >= ROW_GROUP:
+                    w.write_table(pa.concat_tables(rows), row_group_size=ROW_GROUP)
+                    rows = []
+            if rows:
+                w.write_table(pa.concat_tables(rows), row_group_size=ROW_GROUP)

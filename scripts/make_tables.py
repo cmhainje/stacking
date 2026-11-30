@@ -37,6 +37,11 @@ def try_resuming(out_dir: Path, header: Header, parts: list[int]) -> list[int]:
     if not out_dir.exists():
         return parts
 
+    # merging may have deleted the partition tables, so resuming would redo them all
+    for merged in ["galaxies.parquet", "randoms.parquet"]:
+        if (out_dir / merged).exists():
+            raise RuntimeError(f"{out_dir} has already been merged ({merged} exists)")
+
     pq_files = list(out_dir.glob("part*.parquet"))
     if len(pq_files) == 0:
         return parts

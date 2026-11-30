@@ -18,7 +18,8 @@
 #     sbatch slurm/make_tables.sbatch CONFIG OUT
 #
 # To resume, submit again; finished partitions are skipped. The merge only runs if every
-# task succeeds.
+# task succeeds; it writes galaxies.parquet and randoms.parquet, then deletes the
+# per-partition tables. After that, OUT can't be resumed, only made again from scratch.
 
 set -euo pipefail
 : "${1:?need a config}" "${2:?need an output directory}"
@@ -41,4 +42,4 @@ srun --cpus-per-task "$SLURM_CPUS_PER_TASK" --kill-on-bad-exit=0 bash -c '
     fi
 '
 
-.venv/bin/python scripts/merge_tables.py "$OUT" -o "$OUT/galaxies.parquet"
+.venv/bin/python scripts/merge_tables.py "$OUT" --delete-parts
