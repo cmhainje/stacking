@@ -1,0 +1,14 @@
+# LRGs at 0.4 < z < 0.5, wavelength window near H-alpha (obs 0.82-1.04 um).
+# Note: to avoid the atmospheric He I 1.083 um line (blue-shifts to 0.722-0.774
+# um for this z range), we stop a little short of the rest-frame 0.734 that was
+# used in lrg-halpha.toml
+tracer = "LRG"
+caps = ["NGC", "SGC"]
+rand_files = [0, 1]
+z_range = [0.4, 0.5]
+r_range = [0.0, 3.0]        # comoving Mpc; the 1-halo term is inside ~1-2
+wl_range = [0.586, 0.692]   # rest-frame um
+reject_flags = 0x7FD7FFFF   # everything except OUTLIER (bit 19) and SOURCE (bit 21)
+G_max = 20.0
+rand_per_data = 5
+seed = 0
